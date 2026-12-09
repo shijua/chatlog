@@ -38,6 +38,10 @@ func TestRejectedRequestsNeverReachBackend(t *testing.T) {
 		{"GET", "/api/v1/session?limit=1&limit=2", ""},
 		{"GET", "/api/v1/session?format=csv", ""},
 		{"GET", "/api/v1/session?keyword=%zz", ""},
+		{"GET", "/api/v1/folded?limit=1", ""},
+		{"GET", "/api/v1/folded?exclude_talker=example", ""},
+		{"GET", "/api/v1/folded?format=json&format=json", ""},
+		{"POST", "/api/v1/folded", ""},
 		{"GET", "/api/v1/session", "payload"},
 		{"GET", "http://example.org/api/v1/session", ""},
 	}
@@ -66,7 +70,11 @@ func TestAllowedRequestsAreRebuiltAsReads(t *testing.T) {
 				}
 				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader("[]"))}, nil
 			})}
-			r := httptest.NewRequest("GET", path+"?limit=1", nil)
+			query := "?format=json"
+			if allowedQueries[path]["limit"] {
+				query = "?limit=1"
+			}
+			r := httptest.NewRequest("GET", path+query, nil)
 			r.Header.Set("X-HTTP-Method-Override", "POST")
 			r.Header.Set("Authorization", "test-value")
 			w := httptest.NewRecorder()

@@ -57,6 +57,7 @@ func (s *Service) initAPIRouter() {
 	{
 		api.GET("/chatlog", s.handleChatlog)
 		api.GET("/timeline", s.handleTimeline)
+		api.GET("/folded", s.handleFolded)
 		api.GET("/contact", s.handleContacts)
 		api.GET("/chatroom", s.handleChatRooms)
 		api.GET("/session", s.handleSessions)

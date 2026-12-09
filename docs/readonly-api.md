@@ -16,10 +16,49 @@ All endpoints use GET and return JSON. `format=json` is optional; other formats 
 | `/api/v1/session` | `keyword`, `limit`, `offset`, `format` |
 | `/api/v1/contact` | `keyword`, `limit`, `offset`, `format` |
 | `/api/v1/chatroom` | `keyword`, `limit`, `offset`, `format` |
+| `/api/v1/folded` | `format` (complete minimised-group list; no pagination or filters) |
 | `/api/v1/chatlog` | `talker`, `time`, `sender`, `keyword`, `limit`, `offset`, `format` |
 | `/api/v1/timeline` | `start`, `end`, `limit`, `cursor`, `exclude_talker`, `exclude_sender`, `format` |
 
 Use chatlog's `keyword` for message search. See [timeline parameters and pagination](timeline-api.md) for account-wide time ranges.
+
+### Folded/minimised groups
+
+`GET /api/v1/folded` returns the complete current list from the decrypted macOS WeChat 3.x
+`Group/group_new.db` → `GroupContact`, independently of the session list:
+
+```json
+{
+  "items": [
+    {"userName": "example@chatroom", "nickName": "Example group", "remark": "",
+     "folded": true, "type_flags": 268435458, "chatroom_status": 1}
+  ],
+  "total": 1,
+  "generated_at": "2026-12-09T12:00:00Z",
+  "source_updated_at": "2026-12-09T11:59:50Z"
+}
+```
+
+The verified Mac 3.8.9 `WCContactData.isInGroupBox` rule requires contact bit 1
+(`m_uiType & 2`), minimised bit 28 (`m_uiType & 0x10000000`), and disabled group
+notifications (`m_uiChatRoomStatus != 0`); the username must end in `@chatroom`.
+Names are labels; match `userName` against timeline `talker` on the VM.
+
+`generated_at` is the response generation time. `source_updated_at` is the newest
+modification time of the decrypted database/WAL/journal, **not** the time a user
+changed a group's setting. This is a current-state snapshot, not historical state
+at each message timestamp; freshness depends on the existing decryption service.
+VM clients should retain snapshots when historical reconciliation is needed.
+
+Queries use SQLite read-only mode and a read transaction. Missing/unreadable or
+incompatible databases return 500, unsupported platforms/versions return 501,
+and a source that changes during the query returns 500 for retry. Never replace
+the previous VM list with an empty list after an error. A successful empty list
+is `items: [], total: 0`. Responses are not cached.
+
+This endpoint exposes state only: timeline, chatlog, session and full/incremental
+exports are unchanged. Keep every message in the VM's incremental files; apply
+reminder, summary, follow-up or mention policies separately on the VM.
 
 ## Media endpoints
 
