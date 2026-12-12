@@ -2,6 +2,7 @@ package wechat
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -175,4 +176,37 @@ func TestPollSnapshotChanges(t *testing.T) {
 		t.Fatal("fast pass traversed unrelated directories")
 	}
 
+}
+
+func TestSnapshotBatchCoalescesAndRetries(t *testing.T) {
+	s := NewService(testConfig{platform: "darwin"})
+	s.stop = make(chan struct{})
+	s.queuedSnapshots = make(map[string]struct{})
+	name := "/test/session.db"
+	for _, path := range []string{name, name + "-wal", name + "-wal"} {
+		if err := s.DecryptFileCallback(fsnotify.Event{Name: path, Op: fsnotify.Write}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := 0
+	s.processSnapshotBatch(s.stop, func(path string) error {
+		calls++
+		if path != name {
+			t.Fatalf("unexpected database: %s", path)
+		}
+		return errors.New("temporary error")
+	})
+	if calls != 1 {
+		t.Fatalf("first batch processed %d times", calls)
+	}
+	s.processSnapshotBatch(s.stop, func(path string) error {
+		calls++
+		// An update during processing belongs to the next batch.
+		return s.DecryptFileCallback(fsnotify.Event{Name: path + "-wal", Op: fsnotify.Write})
+	})
+	s.processSnapshotBatch(s.stop, func(string) error { calls++; return nil })
+	s.processSnapshotBatch(s.stop, func(string) error { t.Fatal("empty batch attempted sync"); return nil })
+	if calls != 3 {
+		t.Fatalf("expected one retry and one later update, got %d calls", calls)
+	}
 }

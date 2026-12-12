@@ -21,21 +21,24 @@ import (
 	"github.com/sjzar/chatlog/pkg/util"
 )
 
+const snapshotInterval = 5 * time.Minute
+
 var (
 	DebounceTime = 1 * time.Second
 	MaxWaitTime  = 10 * time.Second
 )
 
 type Service struct {
-	conf           Config
-	lastEvents     map[string]time.Time
-	pendingActions map[string]bool
-	mutex          sync.Mutex
-	fm             *filemonitor.FileMonitor
-	decryptMutex   sync.Mutex
-	decryptLocks   map[string]*sync.Mutex
-	snapshots      map[string]*darwin.SnapshotState
-	stop           chan struct{}
+	conf            Config
+	lastEvents      map[string]time.Time
+	pendingActions  map[string]bool
+	queuedSnapshots map[string]struct{}
+	mutex           sync.Mutex
+	fm              *filemonitor.FileMonitor
+	decryptMutex    sync.Mutex
+	decryptLocks    map[string]*sync.Mutex
+	snapshots       map[string]*darwin.SnapshotState
+	stop            chan struct{}
 }
 
 type Config interface {
@@ -87,6 +90,8 @@ func (s *Service) StartAutoDecrypt() error {
 	s.mutex.Lock()
 	s.stop = make(chan struct{})
 	s.pendingActions = make(map[string]bool)
+	s.queuedSnapshots = make(map[string]struct{})
+	stop := s.stop
 	s.mutex.Unlock()
 	s.fm = filemonitor.NewFileMonitor()
 	s.fm.AddGroup(dbGroup)
@@ -94,7 +99,7 @@ func (s *Service) StartAutoDecrypt() error {
 		log.Debug().Err(err).Msg("failed to start file monitor")
 		return err
 	}
-	// Catch up existing WALs immediately; file notifications only report future writes.
+	// Include existing WALs in the first batch; notifications report future writes.
 	if s.conf.GetPlatform() == "darwin" && s.conf.GetVersion() == 3 {
 		files, err := dbGroup.List()
 		if err != nil {
@@ -107,14 +112,14 @@ func (s *Service) StartAutoDecrypt() error {
 				s.DecryptFileCallback(fsnotify.Event{Name: name, Op: fsnotify.Write})
 			}
 		}
-		go s.pollSnapshots(dbGroup, seen, s.stop)
+		go s.pollSnapshots(dbGroup, seen, stop)
 	}
 	return nil
 }
 
-// Frequent checks touch only known databases and their parent directories.
+// Each batch checks known paths for missed events before processing its queue.
 func (s *Service) pollSnapshots(group *filemonitor.FileGroup, seen map[string]os.FileInfo, stop <-chan struct{}) {
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(snapshotInterval)
 	defer ticker.Stop()
 	dirs := make(map[string]os.FileInfo)
 	for {
@@ -123,13 +128,35 @@ func (s *Service) pollSnapshots(group *filemonitor.FileGroup, seen map[string]os
 			return
 		case <-ticker.C:
 			for _, name := range pollSnapshotChanges(group, seen, dirs) {
-				select {
-				case <-stop:
-					return
-				default:
-				}
 				s.DecryptFileCallback(fsnotify.Event{Name: name, Op: fsnotify.Write})
 			}
+			s.processSnapshotBatch(stop, s.DecryptDBFile)
+		}
+	}
+}
+
+func (s *Service) processSnapshotBatch(stop <-chan struct{}, syncDB func(string) error) {
+	s.mutex.Lock()
+	if s.stop != stop {
+		s.mutex.Unlock()
+		return
+	}
+	batch := s.queuedSnapshots
+	s.queuedSnapshots = make(map[string]struct{})
+	s.mutex.Unlock()
+	for name := range batch {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		if err := syncDB(name); err != nil {
+			log.Error().Err(err).Msg("automatic database snapshot failed; retaining previous output")
+			s.mutex.Lock()
+			if s.stop == stop {
+				s.queuedSnapshots[name] = struct{}{}
+			}
+			s.mutex.Unlock()
 		}
 	}
 }
@@ -143,7 +170,7 @@ func pollSnapshotChanges(group *filemonitor.FileGroup, seen, dirs map[string]os.
 		if _, ok := seen[name]; !ok {
 			seen[name] = nil
 		}
-		// Remember absent WALs too, so their creation is covered by the fast check.
+		// Remember absent WALs too, so their creation is covered by the metadata check.
 		if strings.HasSuffix(name, ".db") {
 			if _, ok := seen[name+"-wal"]; !ok {
 				seen[name+"-wal"] = nil
@@ -244,6 +271,11 @@ func (s *Service) DecryptFileCallback(event fsnotify.Event) error {
 			return nil
 		default:
 		}
+	}
+	if s.queuedSnapshots != nil && s.conf.GetPlatform() == "darwin" && s.conf.GetVersion() == 3 {
+		s.queuedSnapshots[event.Name] = struct{}{}
+		s.mutex.Unlock()
+		return nil
 	}
 	s.lastEvents[event.Name] = time.Now()
 
