@@ -3,8 +3,10 @@ package wechat
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/sjzar/chatlog/internal/errors"
 	"github.com/sjzar/chatlog/internal/wechat"
 	"github.com/sjzar/chatlog/internal/wechat/decrypt"
+	"github.com/sjzar/chatlog/internal/wechat/decrypt/darwin"
 	"github.com/sjzar/chatlog/pkg/filemonitor"
 	"github.com/sjzar/chatlog/pkg/util"
 )
@@ -29,6 +32,10 @@ type Service struct {
 	pendingActions map[string]bool
 	mutex          sync.Mutex
 	fm             *filemonitor.FileMonitor
+	decryptMutex   sync.Mutex
+	decryptLocks   map[string]*sync.Mutex
+	snapshots      map[string]*darwin.SnapshotState
+	stop           chan struct{}
 }
 
 type Config interface {
@@ -44,6 +51,8 @@ func NewService(conf Config) *Service {
 		conf:           conf,
 		lastEvents:     make(map[string]time.Time),
 		pendingActions: make(map[string]bool),
+		snapshots:      make(map[string]*darwin.SnapshotState),
+		decryptLocks:   make(map[string]*sync.Mutex),
 	}
 }
 
@@ -69,22 +78,136 @@ func (s *Service) GetDataKey(info *wechat.Account) (string, error) {
 
 func (s *Service) StartAutoDecrypt() error {
 	log.Info().Msgf("start auto decrypt, data dir: %s", s.conf.GetDataDir())
-	dbGroup, err := filemonitor.NewFileGroup("wechat", s.conf.GetDataDir(), `.*\.db$`, []string{"fts"})
+	dbGroup, err := filemonitor.NewFileGroup("wechat", s.conf.GetDataDir(), `.*\.db(-wal)?$`, []string{"fts"})
 	if err != nil {
 		return err
 	}
 	dbGroup.AddCallback(s.DecryptFileCallback)
 
+	s.mutex.Lock()
+	s.stop = make(chan struct{})
+	s.pendingActions = make(map[string]bool)
+	s.mutex.Unlock()
 	s.fm = filemonitor.NewFileMonitor()
 	s.fm.AddGroup(dbGroup)
 	if err := s.fm.Start(); err != nil {
 		log.Debug().Err(err).Msg("failed to start file monitor")
 		return err
 	}
+	// Catch up existing WALs immediately; file notifications only report future writes.
+	if s.conf.GetPlatform() == "darwin" && s.conf.GetVersion() == 3 {
+		files, err := dbGroup.List()
+		if err != nil {
+			return err
+		}
+		seen := make(map[string]os.FileInfo)
+		for _, name := range files {
+			seen[name], _ = os.Stat(name)
+			if strings.HasSuffix(name, "-wal") {
+				s.DecryptFileCallback(fsnotify.Event{Name: name, Op: fsnotify.Write})
+			}
+		}
+		go s.pollSnapshots(dbGroup, seen, s.stop)
+	}
 	return nil
 }
 
+// Frequent checks touch only known databases and their parent directories.
+func (s *Service) pollSnapshots(group *filemonitor.FileGroup, seen map[string]os.FileInfo, stop <-chan struct{}) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	dirs := make(map[string]os.FileInfo)
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			for _, name := range pollSnapshotChanges(group, seen, dirs) {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				s.DecryptFileCallback(fsnotify.Event{Name: name, Op: fsnotify.Write})
+			}
+		}
+	}
+}
+
+func sameSnapshotFile(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime() == b.ModTime()
+}
+
+func pollSnapshotChanges(group *filemonitor.FileGroup, seen, dirs map[string]os.FileInfo) []string {
+	add := func(name string) {
+		if _, ok := seen[name]; !ok {
+			seen[name] = nil
+		}
+		// Remember absent WALs too, so their creation is covered by the fast check.
+		if strings.HasSuffix(name, ".db") {
+			if _, ok := seen[name+"-wal"]; !ok {
+				seen[name+"-wal"] = nil
+			}
+		}
+		dir := filepath.Dir(name)
+		if _, ok := dirs[dir]; !ok {
+			dirs[dir] = nil
+		}
+	}
+	for name := range seen {
+		add(name)
+	}
+	for dir, old := range dirs {
+		info, err := os.Stat(dir)
+		if err != nil || sameSnapshotFile(old, info) {
+			continue
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasSuffix(name, ".db") && !strings.HasSuffix(name, ".db-wal") {
+				continue
+			}
+			path := filepath.Join(dir, name)
+			if group.Match(path) {
+				add(path)
+			}
+		}
+		dirs[dir] = info
+	}
+	var changed []string
+	for name, old := range seen {
+		info, err := os.Stat(name)
+		if err != nil && !os.IsNotExist(err) {
+			continue
+		}
+		if old == nil && info == nil {
+			continue
+		}
+		if !sameSnapshotFile(old, info) {
+			changed = append(changed, name)
+		}
+		seen[name] = info
+	}
+	return changed
+}
+
 func (s *Service) StopAutoDecrypt() error {
+	s.mutex.Lock()
+	if s.stop != nil {
+		select {
+		case <-s.stop:
+		default:
+			close(s.stop)
+		}
+	}
+	s.mutex.Unlock()
 	if s.fm != nil {
 		if err := s.fm.Stop(); err != nil {
 			return err
@@ -107,13 +230,28 @@ func (s *Service) DecryptFileCallback(event fsnotify.Event) error {
 		return nil
 	}
 
+	if strings.HasSuffix(event.Name, "-wal") {
+		if s.conf.GetPlatform() != "darwin" || s.conf.GetVersion() != 3 {
+			return nil
+		}
+		event.Name = strings.TrimSuffix(event.Name, "-wal")
+	}
 	s.mutex.Lock()
+	if s.stop != nil {
+		select {
+		case <-s.stop:
+			s.mutex.Unlock()
+			return nil
+		default:
+		}
+	}
 	s.lastEvents[event.Name] = time.Now()
 
 	if !s.pendingActions[event.Name] {
 		s.pendingActions[event.Name] = true
+		stop := s.stop
 		s.mutex.Unlock()
-		go s.waitAndProcess(event.Name)
+		go s.waitAndProcess(event.Name, stop)
 	} else {
 		s.mutex.Unlock()
 	}
@@ -121,66 +259,124 @@ func (s *Service) DecryptFileCallback(event fsnotify.Event) error {
 	return nil
 }
 
-func (s *Service) waitAndProcess(dbFile string) {
+func (s *Service) waitAndProcess(dbFile string, stop <-chan struct{}) {
 	start := time.Now()
 	for {
-		time.Sleep(DebounceTime)
+		select {
+		case <-stop:
+			return
+		case <-time.After(DebounceTime):
+		}
 
+		select {
+		case <-stop:
+			return
+		default:
+		}
 		s.mutex.Lock()
 		lastEventTime := s.lastEvents[dbFile]
 		elapsed := time.Since(lastEventTime)
 		totalElapsed := time.Since(start)
 
 		if elapsed >= DebounceTime || totalElapsed >= MaxWaitTime {
-			s.pendingActions[dbFile] = false
 			s.mutex.Unlock()
 
 			log.Debug().Msgf("Processing file: %s", dbFile)
-			s.DecryptDBFile(dbFile)
-			return
+			err := s.DecryptDBFile(dbFile)
+			if err != nil {
+				log.Error().Err(err).Msg("automatic database snapshot failed; retaining previous output")
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			s.mutex.Lock()
+			if err == nil && !s.lastEvents[dbFile].After(lastEventTime) {
+				s.pendingActions[dbFile] = false
+				s.mutex.Unlock()
+				return
+			}
+			s.mutex.Unlock()
+			// Retry unstable snapshots and failures without requiring a new notification.
+			if err != nil {
+				select {
+				case <-stop:
+					return
+				case <-time.After(4 * time.Second):
+				}
+			}
+			start = time.Now()
+			continue
 		}
 		s.mutex.Unlock()
 	}
 }
 
 func (s *Service) DecryptDBFile(dbFile string) error {
-
+	s.decryptMutex.Lock()
+	lock := s.decryptLocks[dbFile]
+	if lock == nil {
+		lock = new(sync.Mutex)
+		s.decryptLocks[dbFile] = lock
+	}
+	s.decryptMutex.Unlock()
+	lock.Lock()
+	defer lock.Unlock()
+	rel, err := filepath.Rel(s.conf.GetDataDir(), dbFile)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("database outside data directory")
+	}
+	output := filepath.Join(s.conf.GetWorkDir(), rel)
+	if filepath.Clean(output) == filepath.Clean(dbFile) {
+		return fmt.Errorf("source and output must differ")
+	}
+	if err := util.PrepareDir(filepath.Dir(output)); err != nil {
+		return err
+	}
 	decryptor, err := decrypt.NewDecryptor(s.conf.GetPlatform(), s.conf.GetVersion())
 	if err != nil {
 		return err
 	}
-
-	output := filepath.Join(s.conf.GetWorkDir(), dbFile[len(s.conf.GetDataDir()):])
-	if err := util.PrepareDir(filepath.Dir(output)); err != nil {
-		return err
+	if d, ok := decryptor.(*darwin.V3Decryptor); ok {
+		s.decryptMutex.Lock()
+		previous := s.snapshots[dbFile]
+		s.decryptMutex.Unlock()
+		state, err := d.SyncSnapshot(context.Background(), dbFile, output, s.conf.GetDataKey(), previous)
+		if err == nil {
+			s.decryptMutex.Lock()
+			s.snapshots[dbFile] = state
+			s.decryptMutex.Unlock()
+		}
+		if err != errors.ErrAlreadyDecrypted {
+			return err
+		}
 	}
-
-	outputTemp := output + ".tmp"
-	outputFile, err := os.Create(outputTemp)
+	stage, err := os.CreateTemp(filepath.Dir(output), ".chatlog-snapshot-*")
 	if err != nil {
-		return fmt.Errorf("failed to create output file: %v", err)
-	}
-	defer func() {
-		outputFile.Close()
-		if err := os.Rename(outputTemp, output); err != nil {
-			log.Debug().Err(err).Msgf("failed to rename %s to %s", outputTemp, output)
-		}
-	}()
-
-	if err := decryptor.Decrypt(context.Background(), dbFile, s.conf.GetDataKey(), outputFile); err != nil {
-		if err == errors.ErrAlreadyDecrypted {
-			if data, err := os.ReadFile(dbFile); err == nil {
-				outputFile.Write(data)
-			}
-			return nil
-		}
-		log.Err(err).Msgf("failed to decrypt %s", dbFile)
 		return err
 	}
-
-	log.Debug().Msgf("Decrypted %s to %s", dbFile, output)
-
-	return nil
+	defer os.Remove(stage.Name())
+	defer stage.Close()
+	err = decryptor.Decrypt(context.Background(), dbFile, s.conf.GetDataKey(), stage)
+	if err == errors.ErrAlreadyDecrypted {
+		var source *os.File
+		source, err = os.Open(dbFile)
+		if err == nil {
+			_, err = io.Copy(stage, source)
+			source.Close()
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if err = stage.Sync(); err != nil {
+		return err
+	}
+	if err = stage.Close(); err != nil {
+		return err
+	}
+	return os.Rename(stage.Name(), output)
 }
 
 func (s *Service) DecryptDBFiles() error {

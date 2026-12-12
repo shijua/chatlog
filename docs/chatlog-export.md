@@ -57,3 +57,13 @@ To keep a deliberately removed local conversation export from being recreated, a
 ```sh
 python3 -m unittest discover -s scripts -p 'test_chatlog*.py'
 ```
+
+## Mac 3.x WAL freshness
+
+With `server --auto-decrypt`, macOS 3.x synchronization watches both `.db` and `.db-wal` files. Events for a database share a worker (1 second debounce, at most 10 seconds before processing under continuous writes). A 5 second check of known database/WAL paths and their parent-directory metadata compensates for missed notifications and WAL removal. Changed parent directories are checked for new shards or WAL files. Automatic decryption discovers existing databases and WALs at startup. During operation, discovery outside known database directories relies on filesystem notifications.
+
+The reader opens WeChat source files read-only, without injecting into WeChat, requesting a checkpoint, or opening a writable source SQLite connection. WAL headers, rolling frame checksums, salts and encrypted-page HMACs are verified. Only complete committed transactions are applied; incomplete tails are ignored. A checkpoint, WAL reset or replaced output triggers a fresh base snapshot. Otherwise only pages changed since the previous committed frame need decryption. For safe atomic publication, the previous plaintext snapshot is copied to a private stage before applying changed pages; this still incurs file-copy I/O for large databases.
+
+Outputs are standalone SQLite snapshots, atomically replaced only after successful validation of source stability. Failures retain the previous output/progress and retry. This is per-database synchronization, not a transaction spanning all databases. Busy databases, retries and large snapshot copies can increase delay; no fixed latency is guaranteed. Other WeChat versions retain the existing main-database path.
+
+`excluded_table_hashes` and export locking remain unchanged. WAL synchronization updates the local database snapshot; the exporter still skips excluded conversations, including with `--full`. No export or timeline filtering policy is added here.

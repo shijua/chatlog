@@ -117,6 +117,11 @@ func (fg *FileGroup) List() ([]string, error) {
 			return nil
 		}
 
+		// Most entries are media, not databases. Reject their basenames before
+		// allocating/cleaning absolute and relative paths for Match.
+		if !fg.Pattern.MatchString(d.Name()) {
+			return nil
+		}
 		// Convert relative path to absolute
 		absPath := filepath.Join(fg.RootDir, path)
 
