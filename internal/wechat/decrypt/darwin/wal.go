@@ -125,20 +125,25 @@ func (d *V3Decryptor) SyncSnapshot(ctx context.Context, source, output, keyHex s
 	if incremental && previous.Frames == w.frames {
 		return previous, nil
 	}
-	stage, err := os.CreateTemp(filepath.Dir(output), ".chatlog-snapshot-*")
+	// The private directory reserves an unused destination for clonefile.
+	stageDir, err := os.MkdirTemp(filepath.Dir(output), ".chatlog-snapshot-*")
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(stage.Name())
+	defer os.RemoveAll(stageDir)
+	stagePath := filepath.Join(stageDir, "snapshot")
+	var stage *os.File
+	if incremental {
+		stage, err = stageSnapshot(output, stagePath, oi)
+	} else {
+		stage, err = os.OpenFile(stagePath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	}
+	if err != nil {
+		return nil, err
+	}
 	defer stage.Close()
 	start := 0
 	if incremental {
-		f, e := os.Open(output)
-		if e != nil {
-			return nil, e
-		}
-		_, err = io.Copy(stage, f)
-		f.Close()
 		start = previous.Frames
 	} else {
 		err = d.Decrypt(ctx, source, keyHex, stage)
@@ -178,6 +183,7 @@ func (d *V3Decryptor) SyncSnapshot(ctx context.Context, source, output, keyHex s
 			}
 			if pg == 1 {
 				plain = append([]byte(common.SQLiteHeader), plain...)
+				plain[18], plain[19] = 1, 1
 			}
 			if _, err = stage.WriteAt(plain, int64(pg-1)*int64(d.pageSize)); err != nil {
 				return nil, err
@@ -203,8 +209,10 @@ func (d *V3Decryptor) SyncSnapshot(ctx context.Context, source, output, keyHex s
 		return nil, fmt.Errorf("WAL changed during snapshot; retry required")
 	}
 	// Publish a standalone rollback-mode database; never open a source SQLite handle.
-	if _, err = stage.WriteAt([]byte{1, 1}, 18); err != nil {
-		return nil, err
+	if !incremental {
+		if _, err = stage.WriteAt([]byte{1, 1}, 18); err != nil {
+			return nil, err
+		}
 	}
 	if err = stage.Sync(); err != nil {
 		return nil, err
@@ -220,4 +228,37 @@ func (d *V3Decryptor) SyncSnapshot(ctx context.Context, source, output, keyHex s
 		return nil, err
 	}
 	return &SnapshotState{Source: after, Output: out, Header: w.header, Frames: w.frames, Checksum: w.checksum}, nil
+}
+
+// stageSnapshot clones only the local plaintext snapshot. The OS keeps its
+// extents shared until the stage writes to them.
+func stageSnapshot(output, destination string, expected os.FileInfo) (*os.File, error) {
+	base, err := os.Open(output)
+	if err != nil {
+		return nil, err
+	}
+	defer base.Close()
+	info, err := base.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !sameFile(expected, info) {
+		return nil, fmt.Errorf("local snapshot changed before staging; retry required")
+	}
+	cloned, err := cloneSnapshot(base, destination)
+	if err != nil {
+		return nil, err
+	}
+	if cloned {
+		return os.OpenFile(destination, os.O_RDWR, 0)
+	}
+	stage, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := io.Copy(stage, base); err != nil {
+		stage.Close()
+		return nil, err
+	}
+	return stage, nil
 }
