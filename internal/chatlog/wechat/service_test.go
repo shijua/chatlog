@@ -178,6 +178,12 @@ func TestPollSnapshotChanges(t *testing.T) {
 
 }
 
+func TestSnapshotBatchInterval(t *testing.T) {
+	if snapshotInterval != time.Minute {
+		t.Fatalf("snapshot interval = %v, want 1 minute", snapshotInterval)
+	}
+}
+
 func TestSnapshotBatchCoalescesAndRetries(t *testing.T) {
 	s := NewService(testConfig{platform: "darwin"})
 	s.stop = make(chan struct{})

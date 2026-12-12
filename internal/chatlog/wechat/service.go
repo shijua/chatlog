@@ -21,7 +21,7 @@ import (
 	"github.com/sjzar/chatlog/pkg/util"
 )
 
-const snapshotInterval = 5 * time.Minute
+const snapshotInterval = time.Minute
 
 var (
 	DebounceTime = 1 * time.Second
