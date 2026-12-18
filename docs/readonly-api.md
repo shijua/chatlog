@@ -7,6 +7,31 @@ GOTOOLCHAIN=go1.24.0 go build -o bin/chatlog-readonly ./cmd/chatlog-readonly
 ./bin/chatlog-readonly --addr <Mac-Tailscale-IP>:5030 --allow-peer <VM-Tailscale-IP>
 ```
 
+## Manage the Mac gateway
+
+Keep the Mac address and the single authorized VM in `~/.chatlog/readonly-gateway.json`
+with permissions `0600`. Replace both placeholders with the appropriate Tailscale IPv4 addresses.
+
+```json
+{"addr":"<Mac-Tailscale-IP>:5030","allow_peer":"<VM-Tailscale-IP>"}
+```
+
+From the repository root, use the script in place of the direct gateway command above.
+
+```sh
+python3 scripts/chatlog_readonly.py start
+python3 scripts/chatlog_readonly.py status
+python3 scripts/chatlog_readonly.py restart
+python3 scripts/chatlog_readonly.py stop
+```
+
+The default action is `start`. The script manages only `bin/chatlog-readonly` and
+tracks its PID in `~/.chatlog/readonly-gateway.pid`. Start and restart require the
+local backend's session endpoint to respond. Status checks the local listener and
+backend without testing connectivity from the VM. If another process owns the
+address, the script leaves it alone. Stop the managed gateway before changing its
+configuration.
+
 ## JSON endpoints
 
 All endpoints use GET and return JSON. `format=json` is optional; other formats are rejected.
